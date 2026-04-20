@@ -10,7 +10,7 @@ WORKDIR /app
 
 # Copy package files and install npm dependencies
 COPY package.json package-lock.json ./
-RUN npm ci --omit=dev
+RUN npm ci
 
 # Copy application source
 COPY . .
