@@ -1,13 +1,14 @@
 import { readFile, writeFile, mkdir } from "node:fs/promises";
 import path from "node:path";
-import type { Position, ScgAlert } from "./types.js";
+import type { Position, ScgAlert, SignalMeta } from "./types.js";
 import { CONFIG, SOL_MINT } from "./config.js";
 import logger from "./logger.js";
 import { buyTokenWithSol, sellTokenForSol, getWalletTokenBalance, unwrapResidualWsol } from "./jupClient.js";
 import { getBatchPricesParallel, getPriceViaSellQuote } from "./priceFeed.js";
-import { notifyBuy, notifyBuyFail, notifySell, notifySellFail, notifyArmed, notifyMoonbagStart, notifyLlmActive, notifyLlmTighten, notifyMilestone } from "./notifier.js";
+import { notifyBuy, notifyBuyFail, notifySell, notifySellFail, notifyArmed, notifyMoonbagStart, notifyLlmActive, notifyLlmTighten, notifyLlmPartial, notifyTakeProfitPartial, notifyMilestone } from "./notifier.js";
 import { consultLlm, type LlmContext } from "./llmExitAdvisor.js";
 import { getPositionSnapshot } from "./okxClient.js";
+import { getRuntimeSettings, type TpTarget } from "./settingsStore.js";
 import {
   appendLlmTradeRecord,
   computeVerdict,
@@ -19,6 +20,8 @@ import {
 const positions = new Map<string, Position>();
 const BOOT_AT = Date.now();
 let realizedPnlSol = 0;
+
+type CloseReason = "trail" | "stop" | "timeout" | "take_profit" | "manual" | "moonbag_trail" | "moonbag_timeout" | "llm";
 
 const STATE_DIR = path.resolve("state");
 const STATE_FILE = path.join(STATE_DIR, "positions.json");
@@ -42,8 +45,14 @@ export type ClosedTrade = {
   pnlPct: number;
   peakPnlPct: number;
   reason: string;
+  partialCount?: number;
+  partialEntrySol?: number;
+  partialExitSol?: number;
+  remainingEntrySol?: number;
+  remainingExitSol?: number;
   llmReason?: string;
   exitSig?: string;
+  signalMeta?: SignalMeta;
 };
 
 // Serializes writes to closed.json — without this, concurrent closes can
@@ -80,6 +89,129 @@ export async function getClosedTrades(limit = 100): Promise<ClosedTrade[]> {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Signal statistics — distribution of alert metadata across closed trades.
+// ---------------------------------------------------------------------------
+
+function _smean(arr: number[]): number {
+  return arr.length === 0 ? 0 : arr.reduce((a, b) => a + b, 0) / arr.length;
+}
+function _smedian(arr: number[]): number {
+  if (arr.length === 0) return 0;
+  const s = [...arr].sort((a, b) => a - b);
+  const mid = Math.floor(s.length / 2);
+  return s.length % 2 === 1 ? s[mid]! : (s[mid - 1]! + s[mid]!) / 2;
+}
+function _sstdev(arr: number[]): number {
+  if (arr.length < 2) return 0;
+  const m = _smean(arr);
+  return Math.sqrt(arr.reduce((s, x) => s + (x - m) ** 2, 0) / arr.length);
+}
+function _smode(arr: number[]): number | null {
+  if (arr.length === 0) return null;
+  const freq = new Map<number, number>();
+  for (const v of arr) freq.set(v, (freq.get(v) ?? 0) + 1);
+  let best = 1;
+  let bestVal: number | null = null;
+  for (const [v, n] of freq) { if (n > best) { best = n; bestVal = v; } }
+  return bestVal;
+}
+function _spearson(xs: number[], ys: number[]): number {
+  const n = xs.length;
+  if (n < 3) return 0;
+  const mx = _smean(xs), my = _smean(ys);
+  let num = 0, dx2 = 0, dy2 = 0;
+  for (let i = 0; i < n; i++) {
+    const dx = xs[i]! - mx, dy = ys[i]! - my;
+    num += dx * dy; dx2 += dx * dx; dy2 += dy * dy;
+  }
+  const denom = Math.sqrt(dx2 * dy2);
+  return denom === 0 ? 0 : num / denom;
+}
+
+export interface McapTierStat {
+  label: string;
+  minMcap: number;
+  maxMcap: number;
+  count: number;
+  winRate: number;
+  avgPnlPct: number;
+  medianPnlPct: number;
+}
+
+export interface SignalStats {
+  totalTrades: number;
+  mcap: { mean: number; median: number; mode: number | null; min: number; max: number; stdev: number };
+  byMcapTier: McapTierStat[];
+  bestMcapTier: McapTierStat | null;
+  correlations: Record<string, number>;
+  activeFilter: { mcapMin: number; mcapMax: number };
+}
+
+const MCAP_TIERS = [
+  { label: "<$50k",       minMcap: 0,          maxMcap: 50_000 },
+  { label: "$50k–$200k",  minMcap: 50_000,     maxMcap: 200_000 },
+  { label: "$200k–$500k", minMcap: 200_000,    maxMcap: 500_000 },
+  { label: "$500k–$2M",   minMcap: 500_000,    maxMcap: 2_000_000 },
+  { label: ">$2M",        minMcap: 2_000_000,  maxMcap: Infinity },
+];
+
+export async function getSignalStats(): Promise<SignalStats> {
+  const all = await getClosedTrades(500);
+  const withMeta = all.filter((t) => t.signalMeta != null);
+
+  const mcaps = withMeta.map((t) => t.signalMeta!.alert_mcap);
+  const pnls  = withMeta.map((t) => t.pnlPct);
+
+  const byMcapTier: McapTierStat[] = MCAP_TIERS.map((tier) => {
+    const trades = withMeta.filter((t) =>
+      t.signalMeta!.alert_mcap >= tier.minMcap && t.signalMeta!.alert_mcap < tier.maxMcap,
+    );
+    const pnlVals = trades.map((t) => t.pnlPct);
+    const wins = trades.filter((t) => t.pnlPct > 0).length;
+    return {
+      label: tier.label,
+      minMcap: tier.minMcap,
+      maxMcap: tier.maxMcap === Infinity ? 0 : tier.maxMcap,
+      count: trades.length,
+      winRate: trades.length > 0 ? wins / trades.length : 0,
+      avgPnlPct: trades.length > 0 ? _smean(pnlVals) : 0,
+      medianPnlPct: trades.length > 0 ? _smedian(pnlVals) : 0,
+    };
+  });
+
+  const qualified = byMcapTier.filter((t) => t.count >= 3);
+  const bestMcapTier = qualified.length > 0
+    ? qualified.reduce((a, b) => b.avgPnlPct > a.avgPnlPct ? b : a)
+    : null;
+
+  const corrFields: Array<keyof SignalMeta> = [
+    "alert_mcap", "bundler_pct", "kol_count", "bs_ratio", "score", "age_mins", "holders",
+  ];
+  const correlations: Record<string, number> = {};
+  for (const field of corrFields) {
+    const xs = withMeta.map((t) => (t.signalMeta![field] as number) ?? 0);
+    correlations[field] = _spearson(xs, pnls);
+  }
+
+  const { alertFilter } = getRuntimeSettings();
+  return {
+    totalTrades: withMeta.length,
+    mcap: {
+      mean:   _smean(mcaps),
+      median: _smedian(mcaps),
+      mode:   _smode(mcaps),
+      min:    mcaps.length > 0 ? Math.min(...mcaps) : 0,
+      max:    mcaps.length > 0 ? Math.max(...mcaps) : 0,
+      stdev:  _sstdev(mcaps),
+    },
+    byMcapTier,
+    bestMcapTier,
+    correlations,
+    activeFilter: { mcapMin: alertFilter.mcapMin, mcapMax: alertFilter.mcapMax },
+  };
+}
+
 function serializePos(p: Position): Record<string, unknown> {
   return {
     ...p,
@@ -94,6 +226,43 @@ function deserializePos(raw: Record<string, unknown>): Position {
     tokensHeld: BigInt(String(raw.tokensHeld ?? "0")),
     originalTokensHeld: raw.originalTokensHeld ? BigInt(String(raw.originalTokensHeld)) : undefined,
   } as Position;
+}
+
+function getPartialExitAccounting(position: Position, remainingEntrySol: number): {
+  count: number;
+  entrySol: number;
+  exitSol: number;
+  pnlSol: number;
+} {
+  const partials = position.partialExits ?? [];
+  if (partials.length === 0) return { count: 0, entrySol: 0, exitSol: 0, pnlSol: 0 };
+
+  const exitSol = partials.reduce((sum, p) => sum + p.exitSol, 0);
+  const storedEntrySol = partials.reduce((sum, p) => sum + (p.entrySol ?? 0), 0);
+  const hasStoredBasis = partials.every((p) => typeof p.entrySol === "number" && Number.isFinite(p.entrySol));
+
+  if (hasStoredBasis) {
+    const pnlSol = partials.reduce((sum, p) => sum + (p.pnlSol ?? p.exitSol - (p.entrySol ?? 0)), 0);
+    return { count: partials.length, entrySol: storedEntrySol, exitSol, pnlSol };
+  }
+
+  // Back-compat for positions that were already partially sold before we
+  // started persisting tranche basis. Each sellPct is a fraction of the
+  // then-current remaining position, so reconstruct the original basis from
+  // the final remaining basis and walk the partials forward.
+  const remainingFraction = partials.reduce((product, p) => product * (1 - p.sellPct), 1);
+  if (remainingFraction <= 0 || !Number.isFinite(remainingFraction)) {
+    return { count: partials.length, entrySol: storedEntrySol, exitSol, pnlSol: exitSol - storedEntrySol };
+  }
+
+  let entryBefore = remainingEntrySol / remainingFraction;
+  let entrySol = 0;
+  for (const partial of partials) {
+    const allocatedEntry = entryBefore * partial.sellPct;
+    entrySol += allocatedEntry;
+    entryBefore -= allocatedEntry;
+  }
+  return { count: partials.length, entrySol, exitSol, pnlSol: exitSol - entrySol };
 }
 
 function markDirty(): void {
@@ -314,6 +483,19 @@ export async function openPosition(alert: ScgAlert): Promise<Position | null> {
     armed: false,
     openedAt: Date.now(),
     lastTickAt: Date.now(),
+    signalMeta: {
+      alert_mcap:   alert.alert_mcap,
+      age_mins:     alert.age_mins,
+      holders:      alert.holders,
+      bs_ratio:     alert.bs_ratio,
+      bundler_pct:  alert.bundler_pct,
+      top10_pct:    alert.top10_pct,
+      kol_count:    alert.kol_count,
+      signal_count: alert.signal_count,
+      rug_ratio:    alert.rug_ratio,
+      liq_trend:    alert.liq_trend,
+      score:        alert.score,
+    },
   };
   positions.set(alert.mint, position);
   await flushPersist();
@@ -386,6 +568,8 @@ async function tickOne(
   }
 
   position.currentPricePerTokenSol = currentPriceSol;
+  const settings = getRuntimeSettings();
+  const { profitStrategy, risk, trail, runner } = settings.exit;
 
   // Moonbag mode: track moonbag peak separately
   if (position.moonbagMode) {
@@ -397,9 +581,9 @@ async function tickOne(
     const mbElapsed = (Date.now() - (position.moonbagStartedAt ?? Date.now())) / 1000;
 
     let mbReason: "moonbag_trail" | "moonbag_timeout" | null = null;
-    if (CONFIG.MB_TIMEOUT_SECS > 0 && mbElapsed >= CONFIG.MB_TIMEOUT_SECS) {
+    if (runner.timeoutSecs > 0 && mbElapsed >= runner.timeoutSecs) {
       mbReason = "moonbag_timeout";
-    } else if (CONFIG.MB_TRAIL_PCT > 0 && mbDrawdown >= CONFIG.MB_TRAIL_PCT) {
+    } else if (runner.trailPct > 0 && mbDrawdown >= runner.trailPct) {
       mbReason = "moonbag_trail";
     }
 
@@ -426,8 +610,12 @@ async function tickOne(
 
   const pnlPct = currentPriceSol / entry - 1;
   const drawdownFromPeakPct = 1 - currentPriceSol / position.peakPricePerTokenSol;
+  const trailEligible =
+    profitStrategy.type === "trail" ||
+    profitStrategy.type === "llm_managed" ||
+    (profitStrategy.type === "tp_ladder" && profitStrategy.trailRemainder && (position.tpTargetsHit?.length ?? 0) > 0);
 
-  if (!position.armed && pnlPct >= CONFIG.ARM_PCT) {
+  if (!position.armed && trailEligible && pnlPct >= trail.armPct) {
     position.armed = true;
     markDirty();
     logger.info({ mint: position.mint, pnlPct }, "armed trailing");
@@ -437,12 +625,12 @@ async function tickOne(
   // Milestone alerts — fire a Telegram notification (with inline sell button)
   // the first time a position crosses each configured PnL threshold on its
   // way UP. Dedupe via position.milestonesHit so each fires at most once.
-  if (CONFIG.MILESTONES_ENABLED && pnlPct > 0 && CONFIG.MILESTONE_PCTS.length > 0) {
+  if (settings.milestones.enabled && pnlPct > 0 && settings.milestones.pcts.length > 0) {
     const pnlPctWhole = pnlPct * 100;
     const peakPnlPct = (position.peakPricePerTokenSol / entry - 1) * 100;
     const hit = position.milestonesHit ?? [];
     let dirty = false;
-    for (const milestone of CONFIG.MILESTONE_PCTS) {
+    for (const milestone of settings.milestones.pcts) {
       if (pnlPctWhole >= milestone && !hit.includes(milestone)) {
         hit.push(milestone);
         dirty = true;
@@ -467,14 +655,30 @@ async function tickOne(
   }
 
   // Effective trail: LLM may override CONFIG.TRAIL_PCT via dynamicTrailPct
-  const effectiveTrailPct = position.dynamicTrailPct ?? CONFIG.TRAIL_PCT;
+  const effectiveTrailPct = position.dynamicTrailPct ?? trail.trailPct;
 
-  let reason: "trail" | "stop" | "timeout" | null = null;
-  if ((Date.now() - position.openedAt) / 1000 >= CONFIG.MAX_HOLD_SECS) {
+  let reason: "trail" | "stop" | "timeout" | "take_profit" | null = null;
+  const elapsedSecs = (Date.now() - position.openedAt) / 1000;
+  if (risk.maxHoldSecs > 0 && elapsedSecs >= risk.maxHoldSecs) {
     reason = "timeout";
-  } else if (pnlPct <= -CONFIG.STOP_PCT) {
+  } else if (pnlPct <= -risk.stopPct) {
     reason = "stop";
-  } else if (position.armed && drawdownFromPeakPct >= effectiveTrailPct) {
+  } else if (profitStrategy.type === "fixed_tp" && pnlPct >= profitStrategy.fixedTargetPct) {
+    reason = "take_profit";
+  } else if (profitStrategy.type === "tp_ladder") {
+    const target = findTriggeredTpTarget(position, profitStrategy.ladderTargets, pnlPct);
+    if (target) {
+      if (target.target.sellPct >= 0.999) {
+        reason = "take_profit";
+      } else {
+        await partialSellForTakeProfit(position, target.index, target.target, pnlPct);
+        position.lastTickAt = Date.now();
+        return;
+      }
+    }
+  }
+
+  if (!reason && trailEligible && position.armed && drawdownFromPeakPct >= effectiveTrailPct) {
     reason = "trail";
   }
 
@@ -494,16 +698,22 @@ async function tickOne(
 
         let stillTriggered = false;
         if (reason === "timeout") {
-          stillTriggered = (Date.now() - position.openedAt) / 1000 >= CONFIG.MAX_HOLD_SECS;
+          stillTriggered = risk.maxHoldSecs > 0 && (Date.now() - position.openedAt) / 1000 >= risk.maxHoldSecs;
         } else if (reason === "stop") {
-          stillTriggered = confirmedPnl <= -CONFIG.STOP_PCT;
+          stillTriggered = confirmedPnl <= -risk.stopPct;
+        } else if (reason === "take_profit") {
+          if (profitStrategy.type === "fixed_tp") {
+            stillTriggered = confirmedPnl >= profitStrategy.fixedTargetPct;
+          } else if (profitStrategy.type === "tp_ladder") {
+            stillTriggered = Boolean(findTriggeredTpTarget(position, profitStrategy.ladderTargets, confirmedPnl));
+          }
         } else if (reason === "trail") {
           stillTriggered = position.armed && confirmedDrawdown >= effectiveTrailPct;
         }
 
         if (stillTriggered) {
           // Skip moonbag when LLM is active — LLM owns post-arm exit decisions.
-          if (reason === "trail" && CONFIG.MOONBAG_PCT > 0 && !CONFIG.LLM_EXIT_ENABLED) {
+          if ((reason === "trail" || reason === "take_profit") && runner.keepPct > 0 && !CONFIG.LLM_EXIT_ENABLED) {
             await partialSellAndMoonbag(position, reason);
           } else {
             await closePosition(position.mint, reason);
@@ -512,14 +722,14 @@ async function tickOne(
           logger.info({ mint: position.mint, reason, confirmedPrice }, "exit dismissed after re-quote");
         }
       } else {
-        if (reason === "trail" && CONFIG.MOONBAG_PCT > 0 && !CONFIG.LLM_EXIT_ENABLED) {
+        if ((reason === "trail" || reason === "take_profit") && runner.keepPct > 0 && !CONFIG.LLM_EXIT_ENABLED) {
           await partialSellAndMoonbag(position, reason);
         } else {
           await closePosition(position.mint, reason);
         }
       }
     } else {
-      if (reason === "trail" && CONFIG.MOONBAG_PCT > 0 && !CONFIG.LLM_EXIT_ENABLED) {
+      if ((reason === "trail" || reason === "take_profit") && runner.keepPct > 0 && !CONFIG.LLM_EXIT_ENABLED) {
         await partialSellAndMoonbag(position, reason);
       } else {
         await closePosition(position.mint, reason);
@@ -533,11 +743,119 @@ async function tickOne(
 const MAX_SELL_RETRIES = 10;
 const SELL_RETRY_COOLDOWN_MS = 60_000;
 
-async function partialSellAndMoonbag(position: Position, reason: "trail"): Promise<void> {
+function findTriggeredTpTarget(
+  position: Position,
+  targets: TpTarget[],
+  pnlPct: number,
+): { index: number; target: TpTarget } | null {
+  const hit = position.tpTargetsHit ?? [];
+  for (let index = 0; index < targets.length; index++) {
+    const target = targets[index];
+    if (!target || hit.includes(index)) continue;
+    if (pnlPct >= target.pnlPct) return { index, target };
+  }
+  return null;
+}
+
+async function partialSellForTakeProfit(
+  position: Position,
+  targetIndex: number,
+  target: TpTarget,
+  currentPnlPctDecimal: number,
+): Promise<void> {
+  if (position.status !== "open") {
+    logger.debug({ mint: position.mint, currentStatus: position.status }, "[tp] skipped - not in 'open' state");
+    return;
+  }
+  if (position.lastSellAttemptAt && Date.now() - position.lastSellAttemptAt < SELL_RETRY_COOLDOWN_MS) {
+    logger.debug({ mint: position.mint, targetIndex }, "[tp] within sell cooldown, skipping");
+    return;
+  }
+
+  const mint = position.mint;
+  position.status = "closing";
+  position.lastSellAttemptAt = Date.now();
+  markDirty();
+
+  const walletBalance = await getWalletTokenBalance(mint);
+  if (walletBalance === 0n) {
+    position.status = "closed";
+    position.exitReason = "manual";
+    markDirty();
+    scheduleCleanup(mint);
+    return;
+  }
+
+  const totalTokens = walletBalance ?? position.tokensHeld;
+  const sellTokens = BigInt(Math.floor(Number(totalTokens) * target.sellPct));
+  const remainingTokens = totalTokens - sellTokens;
+
+  if (sellTokens <= 0n || remainingTokens <= 0n) {
+    position.status = "open";
+    markDirty();
+    await closePosition(mint, "take_profit");
+    return;
+  }
+
+  const sellResult = await sellTokenForSol(mint, sellTokens);
+  if (!sellResult) {
+    position.status = "open";
+    markDirty();
+    logger.warn({ mint, targetIndex, sellPct: target.sellPct }, "[tp] partial sell failed, will retry");
+    return;
+  }
+
+  const exitSol = Number(sellResult.solReceivedLamports) / 1e9;
+  const entrySolBefore = position.entrySolSpent;
+  const allocatedEntry = entrySolBefore * target.sellPct;
+  const remainingEntry = entrySolBefore * (1 - target.sellPct);
+  realizedPnlSol += exitSol - allocatedEntry;
+
+  position.originalTokensHeld = position.originalTokensHeld ?? totalTokens;
+  position.tokensHeld = remainingTokens;
+  position.entrySolSpent = remainingEntry;
+  position.status = "open";
+  position.sellFailureCount = 0;
+  position.lastSellAttemptAt = undefined;
+  position.tpTargetsHit = Array.from(new Set([...(position.tpTargetsHit ?? []), targetIndex])).sort((a, b) => a - b);
+  position.partialExits = position.partialExits ?? [];
+  position.partialExits.push({
+    at: Date.now(),
+    sellPct: target.sellPct,
+    entrySol: allocatedEntry,
+    exitSol,
+    pnlSol: exitSol - allocatedEntry,
+    priceSol: position.currentPricePerTokenSol,
+    reason: `take_profit:${Math.round(target.pnlPct * 100)}%`,
+    sig: sellResult.signature,
+  });
+  await flushPersist();
+
+  const partialPnlPct = allocatedEntry > 0 ? (exitSol / allocatedEntry - 1) * 100 : 0;
+  logger.info(
+    { mint, targetIndex, targetPnlPct: target.pnlPct, sellPct: target.sellPct, exitSol, partialPnlPct, remainingTokens: remainingTokens.toString() },
+    "[tp] partial take-profit executed",
+  );
+  void notifyTakeProfitPartial({
+    name: position.name,
+    mint,
+    targetPnlPct: target.pnlPct,
+    sellPct: target.sellPct,
+    exitSol,
+    partialPnlSol: exitSol - allocatedEntry,
+    partialPnlPct,
+    currentPnlPct: currentPnlPctDecimal * 100,
+    signature: sellResult.signature ?? "",
+  });
+  unwrapResidualWsol().catch((err) => logger.warn({ err: String(err) }, "[wsol] post-tp-partial unwrap failed"));
+}
+
+async function partialSellAndMoonbag(position: Position, reason: "trail" | "take_profit"): Promise<void> {
   if (position.status !== "open") {
     logger.debug({ mint: position.mint, currentStatus: position.status }, "[partial-sell] skipped — not in 'open' state");
     return;
   }
+  const runner = getRuntimeSettings().exit.runner;
   const mint = position.mint;
   position.status = "closing";
   position.lastSellAttemptAt = Date.now();
@@ -552,7 +870,7 @@ async function partialSellAndMoonbag(position: Position, reason: "trail"): Promi
     return;
   }
   const totalTokens = walletBalance ?? position.tokensHeld;
-  const moonbagTokens = BigInt(Math.floor(Number(totalTokens) * CONFIG.MOONBAG_PCT));
+  const moonbagTokens = BigInt(Math.floor(Number(totalTokens) * runner.keepPct));
   const sellTokens = totalTokens - moonbagTokens;
 
   if (sellTokens <= 0n) {
@@ -571,15 +889,26 @@ async function partialSellAndMoonbag(position: Position, reason: "trail"): Promi
 
   const exitSol = Number(sellResult.solReceivedLamports) / 1e9;
   const entrySol = position.entrySolSpent;
-  const sellFraction = 1 - CONFIG.MOONBAG_PCT;
+  const sellFraction = 1 - runner.keepPct;
   const allocatedEntry = entrySol * sellFraction;
-  const moonbagEntry = entrySol * CONFIG.MOONBAG_PCT;
+  const moonbagEntry = entrySol * runner.keepPct;
   const pnlSolPct = allocatedEntry > 0 ? (exitSol / allocatedEntry - 1) * 100 : 0;
   realizedPnlSol += exitSol - allocatedEntry;
 
   position.originalTokensHeld = position.originalTokensHeld ?? totalTokens;
   position.tokensHeld = moonbagTokens;
   position.entrySolSpent = moonbagEntry; // reduce entry basis so moonbag close has correct PnL
+  position.partialExits = position.partialExits ?? [];
+  position.partialExits.push({
+    at: Date.now(),
+    sellPct: sellFraction,
+    entrySol: allocatedEntry,
+    exitSol,
+    pnlSol: exitSol - allocatedEntry,
+    priceSol: position.currentPricePerTokenSol,
+    reason,
+    sig: sellResult.signature,
+  });
   position.moonbagMode = true;
   position.moonbagPeakPriceSol = position.currentPricePerTokenSol;
   position.moonbagStartedAt = Date.now();
@@ -594,7 +923,7 @@ async function partialSellAndMoonbag(position: Position, reason: "trail"): Promi
     : 0;
 
   logger.info(
-    { mint, reason, exitSol, pnlSolPct, moonbagTokens: moonbagTokens.toString(), moonbagPct: CONFIG.MOONBAG_PCT },
+    { mint, reason, exitSol, pnlSolPct, moonbagTokens: moonbagTokens.toString(), moonbagPct: runner.keepPct },
     "partial sell done, moonbag active",
   );
 
@@ -607,15 +936,136 @@ async function partialSellAndMoonbag(position: Position, reason: "trail"): Promi
 
   void notifyMoonbagStart({
     name: position.name, mint,
-    moonbagPct: CONFIG.MOONBAG_PCT,
-    mbTrailPct: CONFIG.MB_TRAIL_PCT,
-    mbTimeoutMins: CONFIG.MB_TIMEOUT_SECS / 60,
+    moonbagPct: runner.keepPct,
+    mbTrailPct: runner.trailPct,
+    mbTimeoutMins: runner.timeoutSecs / 60,
   });
 
   unwrapResidualWsol().catch((err) => logger.warn({ err: String(err) }, "[wsol] post-partial-sell unwrap failed"));
 }
 
-async function closePosition(mint: string, reason: "trail" | "stop" | "timeout" | "manual" | "moonbag_trail" | "moonbag_timeout" | "llm"): Promise<void> {
+/**
+ * LLM-managed partial exit — sell a fraction of the CURRENT tokensHeld and
+ * keep the rest of the position running with its existing trail/stop/LLM
+ * coverage. This is how we capture long-runner upside: lock profit in
+ * chunks while staying exposed for more.
+ *
+ * Key differences from partialSellAndMoonbag (which is for the non-LLM
+ * moonbag flow):
+ *   - Position never flips into "moonbag mode" — the remainder keeps being
+ *     consulted by the LLM each tick.
+ *   - Called by the LLM advisor, not by the static trail path.
+ *   - Entry basis is reduced proportionally so future PnL math on the
+ *     remaining piece is correct (e.g. 50% partial sell cuts entrySolSpent
+ *     in half — remaining piece's PnL is measured vs the residual entry).
+ */
+async function partialSellPosition(
+  position: Position,
+  sellPct: number,
+  reason: string,
+): Promise<void> {
+  if (position.status !== "open") {
+    logger.debug({ mint: position.mint, currentStatus: position.status }, "[partial-exit] skipped — not in 'open' state");
+    return;
+  }
+  const mint = position.mint;
+
+  // Cooldown gate — don't fire partials during a sell-retry backoff window.
+  if (position.lastSellAttemptAt && Date.now() - position.lastSellAttemptAt < SELL_RETRY_COOLDOWN_MS) {
+    logger.debug({ mint, sellPct }, "[partial-exit] within sell cooldown, skipping");
+    return;
+  }
+
+  position.status = "closing";
+  position.lastSellAttemptAt = Date.now();
+  markDirty();
+
+  const walletBalance = await getWalletTokenBalance(mint);
+  if (walletBalance === 0n) {
+    // Position tokens no longer present — treat as fully closed (manual sell).
+    position.status = "closed";
+    position.exitReason = "manual";
+    markDirty();
+    scheduleCleanup(mint);
+    return;
+  }
+  const totalTokens = walletBalance ?? position.tokensHeld;
+  const sellTokens = BigInt(Math.floor(Number(totalTokens) * sellPct));
+  const remainingTokens = totalTokens - sellTokens;
+
+  // Guards: avoid edge cases that would leave a useless dust position
+  if (sellTokens <= 0n || remainingTokens < totalTokens / 10n) {
+    logger.warn({ mint, totalTokens: totalTokens.toString(), sellTokens: sellTokens.toString(), remainingTokens: remainingTokens.toString() }, "[partial-exit] degenerate sell size, escalating to exit_now");
+    position.status = "open";
+    markDirty();
+    await closePosition(mint, "llm");
+    return;
+  }
+
+  const sellResult = await sellTokenForSol(mint, sellTokens);
+  if (!sellResult) {
+    position.status = "open";
+    markDirty();
+    logger.warn({ mint, sellPct }, "[partial-exit] sell failed, will retry on next LLM consult after cooldown");
+    return;
+  }
+
+  const exitSol = Number(sellResult.solReceivedLamports) / 1e9;
+  const entrySolBefore = position.entrySolSpent;
+  const allocatedEntry = entrySolBefore * sellPct;
+  const remainingEntry = entrySolBefore * (1 - sellPct);
+  realizedPnlSol += exitSol - allocatedEntry;
+
+  // Capture original tokensHeld the FIRST time a partial fires, so we can
+  // compute a true "full-round-trip" PnL later.
+  position.originalTokensHeld = position.originalTokensHeld ?? totalTokens;
+
+  // Update position state: reduced size, reduced basis, back to open.
+  position.tokensHeld = remainingTokens;
+  position.entrySolSpent = remainingEntry;
+  position.status = "open";
+  position.sellFailureCount = 0;
+  position.lastSellAttemptAt = undefined;
+  position.lastLlmReason = reason;
+
+  // Log the partial in the position history so subsequent consults know.
+  position.partialExits = position.partialExits ?? [];
+  position.partialExits.push({
+    at: Date.now(),
+    sellPct,
+    entrySol: allocatedEntry,
+    exitSol,
+    pnlSol: exitSol - allocatedEntry,
+    priceSol: position.currentPricePerTokenSol,
+    reason,
+    sig: sellResult.signature,
+  });
+  markDirty();
+
+  const partialPnlPct = allocatedEntry > 0 ? (exitSol / allocatedEntry - 1) * 100 : 0;
+  const currentPnlPct = position.entryPricePerTokenSol > 0
+    ? (position.currentPricePerTokenSol / position.entryPricePerTokenSol - 1) * 100
+    : 0;
+
+  logger.info(
+    { mint, sellPct, exitSol, partialPnlPct, currentPnlPct, remainingTokens: remainingTokens.toString(), priorPartials: position.partialExits.length - 1 },
+    "[llm] partial_exit executed",
+  );
+  void notifyLlmPartial({
+    name: position.name,
+    mint,
+    sellPct,
+    exitSol,
+    partialPnlSol: exitSol - allocatedEntry,
+    partialPnlPct,
+    currentPnlPct,
+    reason,
+    signature: sellResult.signature ?? "",
+  });
+  unwrapResidualWsol().catch((err) => logger.warn({ err: String(err) }, "[wsol] post-partial-exit unwrap failed"));
+}
+
+async function closePosition(mint: string, reason: CloseReason): Promise<void> {
   const position = positions.get(mint);
   if (!position) return;
 
@@ -680,6 +1130,12 @@ async function closePosition(mint: string, reason: "trail" | "stop" | "timeout" 
   const pnlSolPct = entrySol > 0 ? (exitSol / entrySol - 1) * 100 : 0;
   realizedPnlSol += exitSol - entrySol;
 
+  const partials = getPartialExitAccounting(position, entrySol);
+  const cumulativeEntrySol = entrySol + partials.entrySol;
+  const cumulativeExitSol = exitSol + partials.exitSol;
+  const cumulativePnlSol = cumulativeExitSol - cumulativeEntrySol;
+  const cumulativePnlSolPct = cumulativeEntrySol > 0 ? (cumulativeExitSol / cumulativeEntrySol - 1) * 100 : 0;
+
   position.status = "closed";
   position.exitSig = sellResult.signature;
   position.exitReason = reason;
@@ -690,13 +1146,26 @@ async function closePosition(mint: string, reason: "trail" | "stop" | "timeout" 
     : 0;
   const holdSecsLog = Math.floor((Date.now() - position.openedAt) / 1000);
 
-  logger.info({ mint, reason, entrySol, exitSol, pnlSolPct }, "position closed");
+  logger.info(
+    { mint, reason, entrySol, exitSol, pnlSolPct, partialCount: partials.count, cumulativeEntrySol, cumulativeExitSol, cumulativePnlSolPct },
+    "position closed",
+  );
   void appendClosedTrade({
     mint, name: position.name,
     closedAt: Date.now(), openedAt: position.openedAt, holdSecs: holdSecsLog,
-    entrySol, exitSol, pnlSol: exitSol - entrySol, pnlPct: pnlSolPct, peakPnlPct: peakPnlPctLog,
+    entrySol: cumulativeEntrySol,
+    exitSol: cumulativeExitSol,
+    pnlSol: cumulativePnlSol,
+    pnlPct: cumulativePnlSolPct,
+    peakPnlPct: peakPnlPctLog,
+    partialCount: partials.count || undefined,
+    partialEntrySol: partials.count ? partials.entrySol : undefined,
+    partialExitSol: partials.count ? partials.exitSol : undefined,
+    remainingEntrySol: partials.count ? entrySol : undefined,
+    remainingExitSol: partials.count ? exitSol : undefined,
     reason, llmReason: reason === "llm" ? position.lastLlmReason : undefined,
     exitSig: sellResult.signature,
+    signalMeta: position.signalMeta,
   });
 
   // L3 shadow logger: persist decision timeline + post-mortem verdict so
@@ -713,7 +1182,7 @@ async function closePosition(mint: string, reason: "trail" | "stop" | "timeout" 
         entryPnlPct: 0,
         // Store PnL as a decimal (0.574 for +57.4%) — this is the scale the
         // verdict heuristic reasons about, not the whole-percent log value.
-        exitPnlPct: entrySol > 0 ? exitSol / entrySol - 1 : 0,
+        exitPnlPct: cumulativeEntrySol > 0 ? cumulativeExitSol / cumulativeEntrySol - 1 : 0,
         peakPnlPct: position.entryPricePerTokenSol > 0
           ? position.peakPricePerTokenSol / position.entryPricePerTokenSol - 1
           : 0,
@@ -729,9 +1198,9 @@ async function closePosition(mint: string, reason: "trail" | "stop" | "timeout" 
     name: position.name,
     mint,
     reason,
-    entrySol,
-    exitSol,
-    pnlSolPct,
+    entrySol: cumulativeEntrySol,
+    exitSol: cumulativeExitSol,
+    pnlSolPct: cumulativePnlSolPct,
     peakPnlPct: peakPnlPctLog,
     holdSecs: holdSecsLog,
     signature: sellResult.signature ?? "",
@@ -760,16 +1229,15 @@ function scheduleCleanup(mint: string): void {
 //   - per-position throttle of LLM_POLL_MS so multiple ticks within the
 //     window won't double-call the LLM for the same position
 // ---------------------------------------------------------------------------
-const LLM_POLL_MS = 30_000;
-
 export async function tickLlmAdvisor(): Promise<void> {
   if (!CONFIG.LLM_EXIT_ENABLED) return;
 
+  const llmPollMs = CONFIG.LLM_POLL_MS;
   const candidates = Array.from(positions.values()).filter((p) =>
     p.status === "open" &&
     p.armed &&
     !p.moonbagMode &&    // moonbag is disabled when LLM is on, but defensive
-    (!p.lastLlmCheckAt || Date.now() - p.lastLlmCheckAt >= LLM_POLL_MS),
+    (!p.lastLlmCheckAt || Date.now() - p.lastLlmCheckAt >= llmPollMs),
   );
 
   if (candidates.length === 0) return;
@@ -799,6 +1267,15 @@ async function consultOnePosition(position: Position): Promise<void> {
     });
   }
 
+  const settings = getRuntimeSettings();
+  const { profitStrategy } = settings.exit;
+  const isLadderActive = profitStrategy.type === "tp_ladder" && profitStrategy.ladderTargets.length > 0;
+  const originalHeld = position.originalTokensHeld ? BigInt(position.originalTokensHeld) : null;
+  const currentHeld = position.tokensHeld ? BigInt(position.tokensHeld) : null;
+  const remainingPct = originalHeld && currentHeld && originalHeld > 0n
+    ? Number(currentHeld) / Number(originalHeld)
+    : null;
+
   const ctx: LlmContext = {
     name: position.name,
     mint: position.mint,
@@ -810,6 +1287,11 @@ async function consultOnePosition(position: Position): Promise<void> {
     currentTrailPct: position.dynamicTrailPct ?? CONFIG.TRAIL_PCT,
     ceilingTrailPct: CONFIG.TRAIL_PCT,           // user-configured default is the max trail allowed
     holdSecs: Math.floor((Date.now() - position.openedAt) / 1000),
+    ...(isLadderActive && {
+      tpTargets: profitStrategy.ladderTargets,
+      tpTargetsHit: position.tpTargetsHit ?? [],
+      positionSizeRemainingPct: remainingPct ?? undefined,
+    }),
   };
 
   const snapshot = await getPositionSnapshot(position.mint, 30).catch((err) => {
@@ -859,5 +1341,21 @@ async function consultOnePosition(position: Position): Promise<void> {
     position.lastLlmReason = decision.reason;
     markDirty();
     await closePosition(position.mint, "llm");
+    return;
+  }
+
+  if (decision.action === "partial_exit" && decision.sellPct != null) {
+    // Safety caps — defensive beyond the validator in llmExitAdvisor.
+    if (decision.sellPct < 0.10 || decision.sellPct > 0.75) {
+      logger.warn({ mint: position.mint, sellPct: decision.sellPct }, "[llm] partial_exit sellPct out of band, ignoring");
+      return;
+    }
+    // Don't allow too many partial exits per position (sanity cap).
+    const priorPartials = position.partialExits?.length ?? 0;
+    if (priorPartials >= 5) {
+      logger.warn({ mint: position.mint, priorPartials }, "[llm] partial_exit cap reached (5), ignoring");
+      return;
+    }
+    await partialSellPosition(position, decision.sellPct, decision.reason);
   }
 }
